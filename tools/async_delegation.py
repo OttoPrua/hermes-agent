@@ -43,6 +43,9 @@ _executor_max_workers: int = 0
 _records_lock = threading.Lock()
 # delegation_id -> record dict; kept for the run plus a short completed tail.
 _records: dict[str, dict[str, Any]] = {}
+# Submit failed before the worker owned the unit. A queued worker must not run, and must
+# not publish a result, after the record has been deleted.
+_submit_abandoned: set[str] = set()
 # A closed session's token -> the (field, value) selectors a new dispatch is refused for (``refuse_for_session``),
 # and each selector -> the tokens refusing it, so a dispatch checks its own selectors, not every fence.
 _refused: dict[Any, frozenset] = {}
@@ -779,6 +782,48 @@ def _current_origin_session_id() -> str:
 
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
+def claim_dispatch_worker(delegation_id: str, unit_claim: threading.Lock) -> bool:
+    """Take the unit for the queued worker. False when this submit was already abandoned
+    or another side holds the claim.
+
+    Publishing ``_worker_owns`` under the same lock the submit-failure path uses is what
+    keeps that path from deleting the record out from under a worker that already runs.
+    """
+    with _records_lock:
+        if delegation_id in _submit_abandoned:
+            return False
+        if not unit_claim.acquire(blocking=False):
+            return False
+        rec = _records.get(delegation_id)
+        if rec is not None:
+            rec["_worker_owns"] = True
+        return True
+
+
+def _submit_failure_keeps_worker(delegation_id: str) -> bool:
+    """Ownership, decided before any delete. True leaves the in-memory record in place.
+
+    False marks the id abandoned and drops the in-memory record. The caller then deletes
+    the durable dispatch row and only afterwards releases the approval lease.
+    """
+    with _records_lock:
+        rec = _records.get(delegation_id)
+        if rec is not None and rec.get("_worker_owns"):
+            return True
+        _submit_abandoned.add(delegation_id)
+        _records.pop(delegation_id, None)
+        return False
+
+
+def _delete_unscheduled_dispatch(delegation_id: str) -> None:
+    """Drop the durable dispatch row of a unit the worker did not own."""
+    if remote := worker_ledger():
+        remote.unscheduled(delegation_id)
+        return
+    with _DB_LOCK, _ledger() as store:
+        store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
+
+
 def _single_crash(error: str, duration: float) -> dict[str, Any]:
     return {"status": "error", "summary": None, "error": error, "api_calls": 0, "duration_seconds": duration}
 
@@ -859,6 +904,17 @@ def _dispatch_admitted(
     with _records_lock:
         record["_approval_lease"] = lease
 
+    retirement_released = False
+    retirement_release_lock = threading.Lock()
+
+    def release_retirement_once() -> None:
+        nonlocal retirement_released
+        with retirement_release_lock:
+            if retirement_released:
+                return
+            retirement_released = True
+        retirement.release()
+
     def _worker() -> None:
         result: dict[str, Any] = {}
         status = "error"
@@ -875,7 +931,12 @@ def _dispatch_admitted(
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
             result = crash_result(f"{error_type_name(exc)}: {exc}", round(time.time() - dispatched_at, 2))
         finally:
-            _finalize(delegation_id, result, status)
+            try:
+                _finalize(delegation_id, result, status)
+            finally:
+                # submit() can raise after the worker was queued, before the done callback is
+                # armed. Releasing here covers that path; the callback releases the same hold once.
+                release_retirement_once()
 
     from hermes_cli.backend_retirement import retirement
 
@@ -890,19 +951,21 @@ def _dispatch_admitted(
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
             finally:
-                retirement.release()
+                release_retirement_once()
 
         future.add_done_callback(worker_done)
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        retirement.release()
-        lease.release()
-        with _records_lock:
-            _records.pop(delegation_id, None)
-        if remote := worker_ledger():
-            remote.unscheduled(delegation_id)
-        else:
-            with _DB_LOCK, _ledger() as store:
-                store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
+        # Decide who owns the unit before deleting anything. A worker that already took the
+        # claim must keep the in-memory record, the durable dispatch row, and the approval
+        # lease, or its result cannot be finalized. Otherwise delete both records first and
+        # only then release the lease.
+        if _submit_failure_keeps_worker(delegation_id):
+            return {"status": "dispatched", "delegation_id": delegation_id}
+        try:
+            _delete_unscheduled_dispatch(delegation_id)
+        finally:
+            lease.release()
+            release_retirement_once()
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
     if progress_fn is not None:
         _ensure_stale_monitor()

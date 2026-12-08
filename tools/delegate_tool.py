@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 from tools import delegate_tool_config
 from tools.delegate_tool_child_run import (
     _ChildRun, _attach_child, _build_child_goal_message, _close_child, _detach_child, _build_result_entry, _dump_subagent_timeout_diagnostic, _fabricated_entry,
-    _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _Heartbeat, _validate_child_output_schema,
+    _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _Heartbeat, _signal_child_stop,
+    _validate_child_output_schema,
 )
 from tools.delegate_tool_config import (
     _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_max_concurrent_children,
@@ -405,7 +406,9 @@ def _build_child_agent(
 
 def _run_single_child(
     task_index: int, goal: str, child=None, parent_agent=None, *, owner_session_id: Optional[str] = None,
-    owner_transport: Any = None, owner_session_record: Any = None, **_kwargs,
+    owner_transport: Any = None, owner_session_record: Any = None,
+    correlation_id: Optional[str] = None, planned_child_id: Optional[str] = None, startup: Any = None,
+    **_kwargs,
 ) -> dict[str, Any]:
     """Run a pre-built child agent (called from a worker thread) and return its result entry.
 
@@ -419,29 +422,101 @@ def _run_single_child(
       truncated   == (exit_reason == "max_iterations").
 
     * ``"completed"``       — normal finish. See #97655.
+
+    With a host ``SubagentExecutionPolicy`` (``agent.subagent_execution``, ported from G1 native 7562ebb2), the child
+    must hold a permit before it leases credentials or starts; a refusal or a cancel while queued never starts it. A
+    planned policy also requires this child's ``planned_child_id`` from the parent's validated plan. The permit
+    settles once, after the worker exited and its resources were handed back.
     """
+    from agent.subagent_execution import (
+        SubagentExecution, SubagentExecutionRequest, SubagentStartup, take_runner_startup,
+        current_subagent_execution_policy,
+    )
+
+    policy = current_subagent_execution_policy()
+    # The lifecycle entry binds the machine for this runner only. Taking it clears the
+    # handoff before any worker copies the context, so a descendant batch builds its own
+    # machine and settles its own cleanup. An explicit ``startup`` argument still wins.
+    bound = take_runner_startup()
+    if not isinstance(startup, SubagentStartup):
+        startup = bound if bound is not None else SubagentStartup()
+    startup.enter_runner()
+    execution = SubagentExecution(startup=startup)
+    planned = callable(getattr(policy, "plan", None))
+    if not planned:
+        planned_child_id = None
+    if policy is not None:
+        def cancelled() -> bool:
+            return getattr(child, "_interrupt_requested", False) is True
+
+        subagent_id = getattr(child, "_subagent_id", None)
+        if isinstance(subagent_id, str) and subagent_id and not cancelled() and (not planned or planned_child_id):
+            request = SubagentExecutionRequest(subagent_id, task_index, planned_child_id if planned else correlation_id)
+            try:
+                permit = policy.acquire(request, cancelled)
+                if permit is not None:
+                    execution = SubagentExecution(
+                        permit, request, cancelled, logical_child_id=planned_child_id, startup=startup,
+                    )
+                    startup.admit()
+            except Exception:
+                logger.error("Subagent execution admission failed")
+        if execution.permit is None or cancelled():
+            was_cancelled = cancelled()
+            startup.refuse()
+            try:
+                # Never started: a continued child's durable claim goes back (a stopped auto run ends stopped).
+                startup.release_claim(child)
+            except Exception:
+                logger.error("Unstarted subagent claim release failed")
+            try:
+                _detach_child(parent_agent, child)
+            finally:
+                execution.controller_exited(lambda: _close_child(child, "Failed to close unstarted subagent"))
+            if was_cancelled:
+                entry = _fabricated_entry(task_index, "interrupted", "Cancelled before subagent start", child)
+            else:
+                entry = _fabricated_entry(task_index, "error", "Subagent execution not admitted", child)
+                entry["error_code"] = "execution_not_admitted"
+            if getattr(child, "_delegate_run_origin", None) == "auto":
+                # Handed back above; the next attempt or its give-up is the one report.
+                entry["unstarted_auto"] = True
+            if planned_child_id or execution.request is not None:
+                entry["logical_child_id"] = planned_child_id or execution.request.subagent_id
+            return entry
+
+    entry = _run_admitted_child(
+        task_index, goal, child, parent_agent, owner_session_id=owner_session_id,
+        owner_transport=owner_transport, owner_session_record=owner_session_record, execution=execution,
+    )
+    if planned_child_id or execution.request is not None:
+        entry["logical_child_id"] = planned_child_id or execution.request.subagent_id
+    return entry
+
+
+def _run_admitted_child(
+    task_index, goal, child, parent_agent, *, owner_session_id, owner_transport, owner_session_record, execution,
+) -> dict[str, Any]:
     child_progress_cb = getattr(child, "tool_progress_callback", None)
-    try:
-        child_pool, leased_cred_id = _lease_child_credential(child)
-        # Heartbeat keeps the parent's _last_activity_ts moving so the gateway inactivity timeout doesn't fire while
-        # the child works; once the child looks stale (see _HEARTBEAT_STALE_CYCLES_*) it also ends await_child's wait.
-        heartbeat = _Heartbeat(child, parent_agent, task_index)
-        # TUI/RPC registry entry (kill/pause/status by subagent_id); None for test
-        # doubles without a stable id. Unregistered in the finally block.
-        _subagent_id = _register_child(
-            child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
-            owner_session_record=owner_session_record,
-        )
-    except BaseException:
-        # Nothing below runs, so a continued child's durable claim is handed back here.
-        from tools.delegate_tool_resumable import release_unstarted
-        release_unstarted(child)
-        raise
-    run = _ChildRun(child, parent_agent, task_index, goal, _subagent_id, child_progress_cb, heartbeat=heartbeat)
+    # codex r6 P1-1 (as native 7562ebb2): setup runs under the same teardown as the run, so a setup failure releases
+    # every resource it acquired (credential lease, registry entry, attachment, approval registration, resume claim)
+    # before the permit settles.
+    run = _ChildRun(child, parent_agent, task_index, goal, None, child_progress_cb, execution=execution)
+    child_pool = leased_cred_id = None
     # Set when a timed-out Future still owns the child: closing it from this
     # thread before the worker settles races the conversation's finally path.
     _child_close_deferred = False
     try:
+        child_pool, leased_cred_id = _lease_child_credential(child)
+        # Heartbeat keeps the parent's _last_activity_ts moving so the gateway inactivity timeout doesn't fire while
+        # the child works; once the child looks stale (see _HEARTBEAT_STALE_CYCLES_*) it also ends await_child's wait.
+        run.heartbeat = heartbeat = _Heartbeat(child, parent_agent, task_index)
+        # TUI/RPC registry entry (kill/pause/status by subagent_id); None for test
+        # doubles without a stable id. Unregistered by cleanup.
+        run.subagent_id = _subagent_id = _register_child(
+            child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
+            owner_session_record=owner_session_record,
+        )
         heartbeat.start()
         _safe_progress(child_progress_cb, "subagent.start", preview=goal)
         run.seed_workspace()
@@ -454,9 +529,16 @@ def _run_single_child(
         result, failure_entry, _child_close_deferred = run.await_child()
         if failure_entry is not None:
             return run.settle(failure_entry)
+        if isinstance(result, dict) and result.get("_not_started"):
+            # codex r6 P1-2: the worker-boundary fence (or the parent's stop on an automatic run) refused the start,
+            # so no run record was written; cleanup hands the resume claim back.
+            return run.settle(_unstarted_entry(run, task_index, child, execution))
         run.turn_exit_reason = result.get("turn_exit_reason") if isinstance(result, dict) else None
 
-        schema = _validate_child_output_schema(child, result, task_index, run.child_task_id, run.relay_text)
+        # codex r6 P1-4: a schema repair ran inside the fenced worker; never start one from this thread.
+        schema = run.schema_outcome or _validate_child_output_schema(
+            child, result, task_index, run.child_task_id, run.relay_text, retry=False,
+        )
         _merge_late_steer(result, _subagent_id, child)
         # Flush any remaining batched progress to gateway
         if child_progress_cb and hasattr(child_progress_cb, "_flush"):
@@ -474,12 +556,42 @@ def _run_single_child(
         _late_pending_steer = run.close_steering()
         logging.exception(f"[subagent-{task_index}] failed")
         # Entry status "error" (contract), progress event status "failed" (UI vocabulary).
+        entry = _fabricated_entry(task_index, "error", str(exc), child, run.elapsed())
+        # Setup failed before record_start. Cleanup hands the claim back, so an automatic
+        # resume must not also report this error to the parent.
+        if getattr(child, "_delegate_run_origin", None) == "auto" and not execution.startup.durable_written:
+            entry["unstarted_auto"] = True
         return run.settle(run.finish_failed(
-            _fabricated_entry(task_index, "error", str(exc), child, run.elapsed()), _late_pending_steer,
+            entry, _late_pending_steer,
             preview=str(exc), summary=str(exc), status="failed",
         ))
+    except BaseException:
+        run.close_steering()
+        _signal_child_stop(child)
+        raise
     finally:
-        run.cleanup(heartbeat=heartbeat, child_pool=child_pool, leased_cred_id=leased_cred_id, close_deferred=_child_close_deferred)
+        # The approval registration ends with the child in ``_close_child``, after the worker exited.
+        run.cleanup(heartbeat=run.heartbeat, child_pool=child_pool, leased_cred_id=leased_cred_id, close_deferred=_child_close_deferred)
+
+
+def _unstarted_entry(run, task_index, child, execution) -> dict[str, Any]:
+    """Entry of a child whose worker never began its conversation (the start fence refused it)."""
+    origin = getattr(child, "_delegate_run_origin", None)
+    if origin in ("continue", "auto"):
+        run.worktree_info = None  # the record's tree: still the parent's to keep or release
+    cancelled = getattr(child, "_delegate_auto_cancelled", None)
+    if isinstance(cancelled, str):
+        entry = _fabricated_entry(task_index, "interrupted", cancelled, child)
+    elif execution.cancelled():
+        entry = _fabricated_entry(task_index, "interrupted", "Cancelled before subagent start", child)
+    else:
+        entry = _fabricated_entry(task_index, "error", "Subagent execution not admitted", child)
+        entry["error_code"] = "execution_not_admitted"
+    if origin == "auto" or isinstance(cancelled, str):
+        # Handed back by cleanup; the next attempt or its give-up is the one report.
+        entry["unstarted_auto"] = True
+    reason = entry.get("error") or entry.get("summary") or entry["status"]
+    return run.finish_failed(entry, run.close_steering(), preview=reason, summary=reason)
 
 
 def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -610,6 +722,49 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
     return None
 
 
+def _arm_background_approval_notifiers(children) -> None:
+    """Copy the live gateway notifier onto each background child before the parent turn ends.
+
+    The copy uses the child's subagent id as owner, so the parent's unregister
+    cannot drop it and the child cannot borrow a newer turn's callback.
+    Foreground children run inside the parent turn and must not take a copy.
+    """
+    import tools.approval as approval
+    from tools.approval_context import get_current_session_key
+
+    # v0.23.5 registers one notifier per session. A host that can copy that
+    # registration onto a background child exposes retain_gateway_notify_for_owner.
+    retain = getattr(approval, "retain_gateway_notify_for_owner", None)
+    if retain is None:
+        return
+    session_key = get_current_session_key(default="")
+    if not session_key:
+        return
+    for _i, _task, child in children:
+        owner = getattr(child, "_subagent_id", "")
+        if not isinstance(owner, str) or not owner:
+            continue
+        reg_id = retain(session_key, owner)
+        if reg_id:
+            child._approval_delivery_reg = (session_key, reg_id)
+            child._approval_notify_owner = owner
+
+
+def _release_child_approval_notifier(child) -> None:
+    """Drop the registration ``_arm_background_approval_notifiers`` stored on the child."""
+    if child is None:
+        return
+    reg = getattr(child, "_approval_delivery_reg", None)
+    if not reg:
+        return
+    child._approval_delivery_reg = None
+    try:
+        from tools.approval import unregister_gateway_notify
+        unregister_gateway_notify(reg[0], reg[1])
+    except Exception:
+        logger.debug("background approval notifier release failed", exc_info=True)
+
+
 def delegate_task(
     goal: Optional[str] = None, context: Optional[str] = None, tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
@@ -666,12 +821,34 @@ def delegate_task(
             "delegate_task: ignoring caller-supplied max_iterations=%s; using delegation.max_iterations=%s from config",
             max_iterations, default_max_iter,
         )
-    max_children = _get_max_concurrent_children()
+
+    # G1 E1 (native 7562ebb2): a planned host policy caps the batch and names each child from the parent's plan.
+    from agent.subagent_execution import current_subagent_execution_policy
+    policy = current_subagent_execution_policy()
+    planner = getattr(policy, "plan", None)
+    max_children = policy.batch_limit if callable(planner) else _get_max_concurrent_children()
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
         task_images, err = _coerce_task_images(task_list, images)
+    planned_child_ids = ()
+    if not err and callable(planner):
+        if credentials_cfg is not None:
+            return tool_error("Managed delegation uses the host route.")
+        plan_fields = {"goal", "context", "role", "output_schema", "images", "group"}
+        task_list = [{key: value for key, value in task.items() if key in plan_fields} for task in task_list]
+        descriptors = [
+            (task["goal"], task.get("context"), _normalize_role(task.get("role") or top_role),
+             schema, tuple(images or ()))
+            for task, schema, images in zip(task_list, task_schemas, task_images)
+        ]
+        try:
+            planned_child_ids = planner(parent_agent, descriptors)
+            if len(planned_child_ids) != len(task_list) or not all(planned_child_ids):
+                return tool_error("Delegation plan does not cover this batch")
+        except Exception:
+            return tool_error("Delegation is outside the verified parent plan")
     if not err:
         # One route per task from the active delegation provider (delegation.backend), or from credentials_cfg
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
@@ -688,8 +865,6 @@ def delegate_task(
     if not runnable:
         return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
     refused = [r.refused_entry(i) for i, r in enumerate(routes) if r.error]
-    # Batch-level model/provider labels (transcript headers, completion block): blank when tasks took different
-    # routes, so each child reports what it actually runs on.
     creds = runnable[0].creds if all(r.creds == runnable[0].creds for r in runnable) else dict.fromkeys(runnable[0].creds)
     err = _oneshot_spawn_budget(parent_agent, len(runnable))
     if err:
@@ -729,8 +904,10 @@ def delegate_task(
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
-        live_home=_live_home, refused=refused,
+        live_home=_live_home, refused=refused, planned_child_ids=planned_child_ids,
     )
+    if background:
+        _arm_background_approval_notifiers(children)
     return _run_batch(batch, background)
 
 

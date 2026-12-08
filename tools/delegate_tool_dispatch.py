@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, wait as _cf_wait
 from dataclasses import dataclass, field, replace
@@ -58,6 +59,8 @@ class _Batch:
     # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
     # caller is not a turn, so a joined result would never reach the parent).
     detached_only: bool = False
+    # G1 E1: one host-planned ID per task index (empty without a planned policy).
+    planned_child_ids: tuple[str, ...] = ()
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -68,7 +71,9 @@ class _Batch:
 
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from tools.delegate_tool import _run_single_child
-        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
+        identity = {"planned_child_id": self.planned_child_ids[i]} if self.planned_child_ids else {}
+        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent,
+                                 **self.owner_kwargs(), **identity)
 
 
 def _announce_batch(parent_agent, n_tasks: int, live_deleg_id: Optional[str]) -> None:
@@ -131,9 +136,12 @@ def _waiting_on_resume(entry: dict[str, Any]) -> bool:
 
 
 def _release_unstarted_child(batch: _Batch, child: Any) -> None:
-    """Teardown for a child whose run never started (``_run_single_child``'s finally never runs for it)."""
-    from tools.delegate_tool_resumable import release_unstarted
-    release_unstarted(child)
+    """Teardown for a child whose run never started (``_run_single_child``'s finally never runs for it).
+
+    The claim hand-back is the startup machine's, the same one admission refusal uses.
+    """
+    from agent.subagent_execution import release_unstarted_claim
+    release_unstarted_claim(child)
     _detach_child(batch.parent_agent, child)
     _close_child(child, "Failed to close a subagent that never started")
 
@@ -444,22 +452,36 @@ def _units_of(batch: _Batch) -> list[_Batch]:
     return [replace(batch, children=ch, group=(key[1] if key[0] == "g" else None)) for key, ch in members.items()]
 
 def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
-    """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
+    """Hand ONE unit to the async registry; the runner joins on that unit's children only.
+
+    codex r6 P1-3: the scheduler can queue the worker and still raise from ``submit``. The unit then has one owner:
+    whichever of the queued worker and the caller's synchronous fallback takes ``_unit_claim`` first; the other runs
+    nothing. The returned dict carries the claim under ``"_unit_claim"``."""
     from tools.async_delegation import dispatch_async_delegation_batch
     child_agents = [c for (_, _, c) in unit.children]
+    unit_claim = threading.Lock()
+
+    def _runner() -> dict:
+        # Ownership is published on the dispatch record before this unit runs, under the
+        # same lock the scheduler takes if submit() raises after the worker was queued.
+        # A worker that already owns the unit keeps its record; the fallback does not run it.
+        from tools.async_delegation import claim_dispatch_worker
+        if not claim_dispatch_worker(str(unit_id or ""), unit_claim):
+            return {"results": [], "total_duration_seconds": 0.0}
+        return _execute_and_aggregate(unit, honor_parent_interrupt=False)
 
     def _interrupt():
         for c in child_agents:
             _signal_child_stop(c, "Async delegation cancelled")
 
-    return dispatch_async_delegation_batch(
+    dispatch = dispatch_async_delegation_batch(
         # Call-wide goals: completion formatting indexes them by task_index.
         goals=[t["goal"] for t in unit.task_list], context=unit.context,
         toolsets=None,  # metadata for the completion block only; subagents inherit the parent's toolsets
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
         role=unit.top_role, model=unit.creds["model"] or next(
             (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None),
-        runner=lambda: _execute_and_aggregate(unit, honor_parent_interrupt=False),
+        runner=_runner,
         interrupt_fn=_interrupt, delegation_id=unit_id, slot_key=slot_key,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.
@@ -468,6 +490,13 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
                           and unit.live_writers[i].path is not None},
         progress_fn=lambda: _batch_progress_token(child_agents), **routing,
     )
+    return {**dispatch, "_unit_claim": unit_claim}
+
+
+def _claimed_elsewhere(unit: _Batch) -> list[dict]:
+    """Entries for a rejected unit whose queued worker already owns it: never run a second time here."""
+    return [_fabricated_entry(i, "error", "Background start could not be confirmed; the subagent was not run again", c)
+            for i, _, c in unit.children]
 
 def _restore_parent_cancellation(unit: _Batch) -> None:
     """Rejected children stay owned by the parent: re-attach them (``_attach_child`` replays a stop that
@@ -516,14 +545,23 @@ def _dispatch_background(batch: _Batch) -> str:
             dispatched.append((unit, dispatch["delegation_id"]))
             continue
         _restore_parent_cancellation(unit)
-        if not dispatched and batch.detached_only:
-            return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
+        claim = dispatch.get("_unit_claim")
+        owned_elsewhere = claim is not None and not claim.acquire(blocking=False)
         if not dispatched:
+            if owned_elsewhere:  # its queued worker runs it: the fallback runs the rest of the call only
+                lost = {id(c) for _, _, c in unit.children}
+                batch = replace(batch, children=[e for e in batch.children if id(e[2]) not in lost],
+                                refused=list(batch.refused) + _claimed_elsewhere(unit))
+            if batch.detached_only:
+                return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
             logger.info(
                 "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
                 dispatch.get("error", "rejected"),
             )
             return _run_sync_with_note(batch, "at_capacity")
+        if owned_elsewhere:
+            inline_results.extend(_claimed_elsewhere(unit))
+            continue
         # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
         # the unit inline so no task is silently dropped.
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))

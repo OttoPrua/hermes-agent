@@ -430,10 +430,31 @@ def _finalize_child_results(
         _notify_memory_manager(results, task_list, child_by_index, parent_agent)
         _rollup_children_cost(parent_agent, _fire_subagent_stop_hooks(results, child_by_index, parent_agent))
 
-def _run_child_lifecycle(task_index: int, goal: str, child=None, parent_agent=None) -> dict[str, Any]:
-    """Run one child and apply the same host lifecycle used by delegate_task."""
+def _run_child_lifecycle(
+    task_index: int, goal: str, child=None, parent_agent=None, *, correlation_id: Optional[str] = None,
+    planned_child_id: Optional[str] = None, startup: Any = None,
+) -> dict[str, Any]:
+    """Run one child and apply the same host lifecycle used by delegate_task.
+
+    The lifecycle entry's ``SubagentStartup`` is bound on the context (see
+    ``bind_subagent_startup``). This bridge takes the same ``enter_runner`` transition
+    and does not pass the machine as a keyword: upstream tests replace
+    ``_run_single_child`` with a narrower callable. The real runner reads the context.
+    """
+    from contextlib import nullcontext
+
+    from agent.subagent_execution import SubagentStartup, active_subagent_startup, bind_subagent_startup
     from tools.delegate_tool import _run_single_child
-    result = _run_single_child(task_index, goal, child, parent_agent)
+    identity: dict[str, Any] = {} if correlation_id is None else {"correlation_id": correlation_id}
+    if planned_child_id is not None:
+        identity["planned_child_id"] = planned_child_id
+    explicit = isinstance(startup, SubagentStartup)
+    machine = startup if explicit else active_subagent_startup.get()
+    context = bind_subagent_startup(machine) if explicit else nullcontext()
+    with context:
+        if isinstance(machine, SubagentStartup):
+            machine.enter_runner()
+        result = _run_single_child(task_index, goal, child, parent_agent, **identity)
     result.setdefault("task_index", task_index)
     task = {"goal": goal}
     _finalize_child_results([result], [{"goal": ""} for _ in range(task_index)] + [task], [(task_index, task, child)], parent_agent)

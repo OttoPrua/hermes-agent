@@ -347,7 +347,52 @@ def record_start(run: Any) -> None:
         child._delegate_auto_cancelled = "Not continued: its run record could not be written"
         return
     durable["pending"] = None if outcome else _do
+    # True only when this start committed a running row. A gate that closes during the
+    # write uses it to roll that row back instead of leaving outcome=running.
+    durable["committed"] = outcome is True
     child._delegate_durable = durable
+
+
+def abandon_inconsistent_start(run: Any) -> None:
+    """Drop a start record that must not count: the gate closed during ``record_start``.
+
+    Clears the in-memory durable state so ``record_stop`` cannot flush a running row and
+    ``release_unstarted`` can hand the claim back. A row this start already committed is
+    put back to ``claimed`` when the child still holds that claim (the hand-back matches
+    it), otherwise the row is stopped so it is not left ``running`` and is not classified
+    ``ON_FIX``. The worktree is not touched.
+    """
+    child = getattr(run, "child", None)
+    if child is None:
+        return
+    durable = getattr(child, "_delegate_durable", None)
+    child._delegate_durable = None
+    if not isinstance(durable, dict):
+        return
+    durable["pending"] = None
+    durable["stopped"] = True
+    if not durable.get("committed"):
+        return
+    sid = getattr(run, "subagent_id", None)
+    path = durable.get("db")
+    claim = getattr(child, "_delegate_claim", None)
+    if not sid or path is None:
+        return
+
+    def _do(ledger):
+        stored = ledger.get_subagent(subagent_id=sid)
+        if stored is None or getattr(getattr(stored, "state", None), "value", None) != "running":
+            return False
+        record = _as_record(stored) or {}
+        expires = getattr(stored, "expires_at", None)
+        if isinstance(claim, tuple) and len(claim) >= 2 and claim[1] == sid:
+            return _upsert(ledger, sid, record, state="claimed", pinned=False, expires_at=expires, expected=stored)
+        record = {**record, "outcome": "interrupted", "resume_mode": None}
+        return _upsert(
+            ledger, sid, record, state="stopped", pinned=False, expires_at=expires, expected=stored,
+        )
+
+    _write(path, _do)
 
 
 def _flush(durable: dict[str, Any]) -> bool:

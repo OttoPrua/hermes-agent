@@ -10,8 +10,9 @@ import os
 import threading
 import time
 from tools.delegation_redaction import redact_child_result, redact_child_text
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Any, Dict, List, Optional
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
+from typing import Any, Callable, Dict, List, Optional
+from agent.subagent_execution import SubagentExecution
 from agent.compression_marker import elide
 from agent.interrupt_compat import request_hard_interrupt
 from dataclasses import dataclass, field
@@ -65,6 +66,20 @@ def _reserve_child_transcript(child: Any) -> None:
         # Ownership has transferred, but the child is not attached or published yet.
         child.close()
         raise
+
+
+def _run_child_conversation(child, user_message, task_id, stream_callback, **run_kwargs):
+    """Run one child turn in the delegated-child context.
+
+    v0.23.5 has no per-child approval-owner context. The startup fence around
+    this call is the host admission boundary.
+    """
+    from agent.delegation_context import delegated_child_context
+
+    with delegated_child_context(str(getattr(child, "session_id", "") or "")):
+        return child.run_conversation(
+            user_message=user_message, task_id=task_id, stream_callback=stream_callback, **run_kwargs,
+        )
 
 
 def _num(value: Any, default: int = 0) -> int:
@@ -125,11 +140,18 @@ def _append_missed_steer(entry: dict[str, Any], late_steer: Optional[str]) -> No
         entry["error"] += (" [steer did not land before the subagent stopped: " f"{late_steer}]")
 
 def _close_child(child: Any, log_message: str) -> None:
-    """Best-effort ``child.close()`` (tool sandboxes, browser daemons, httpx clients)."""
-    with _quiet(log_message, exc_info=True):
-        close = getattr(child, "close", None)
-        if callable(close):
-            close()
+    """Best-effort ``child.close()`` (tool sandboxes, browser daemons, httpx clients).
+
+    A stored approval registration ends at the same boundary, so a child that
+    never started (prompt-cache gate, cancel before its executor ran) does not leave it behind."""
+    try:
+        with _quiet(log_message, exc_info=True):
+            close = getattr(child, "close", None)
+            if callable(close):
+                close()
+    finally:
+        from tools.delegate_tool import _release_child_approval_notifier
+        _release_child_approval_notifier(child)
 
 def _with_children_lock(parent_agent: Any, op: str, child: Any) -> None:
     """``parent_agent._active_children.<op>(child)`` under the parent's lock when it has one."""
@@ -478,25 +500,14 @@ def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_i
         )
     return None
 
-def _defer_close_after_timeout(child: Any, child_future: Any, *, cleanup: Any = None) -> None:
-    """Hand close (or the full cleanup tail) to a Future done-callback and drain its transports.
+def _drain_after_timeout(child: Any, child_future: Any) -> None:
+    """Drain pooled sockets so an abandoned SSL read can unwind before child.close().
 
-    The interrupt is cooperative: the worker still runs its finally path, so closing now could close SQLite under its
-    final write — the done-callback is the first safe boundary. The abandoned worker is usually parked in an OpenSSL
-    read; NEVER hard-close that transport from this thread (cross-thread FD release under a live SSL read corrupts
-    native state) — shutdown() the pooled sockets so the read settles with EOF and the worker unwinds. One immediate
-    sweep + one delayed re-sweep for a connection opened in between; a worker that still won't settle keeps its
-    resources until process exit.
+    G1 E1: the close itself is handed to the worker's exit (``SubagentExecution.controller_exited``), the first safe
+    boundary. Use shutdown() from the controller, with one delayed sweep for a late connection; hard-closing FDs under
+    a live SSL read can corrupt native state (#29507/#70773). A worker that still won't settle keeps its resources
+    until process exit.
     """
-    context = contextvars.copy_context()
-    finish = cleanup or (lambda: _close_child(child, "Failed to close timed-out child after worker exit"))
-    child_future.add_done_callback(lambda _done: context.run(finish))
-    # Bounded drain (#94248 native half): the deferred close above only fires once the abandoned worker
-    # unwinds, but that worker is typically parked inside an in-flight OpenSSL read (Codex / httpx). Never
-    # hard-close that transport from this thread — releasing FDs under a live SSL read is the #29507/#70773
-    # native-corruption family. Instead shutdown() the child's pooled sockets, which is FD-safe from any
-    # thread and settles the blocked read with EOF/EPIPE so the worker can unwind and trigger the deferred
-    # close.
     _drain = getattr(child, "_drain_transports_after_abandonment", None)
     if not callable(_drain):
         return
@@ -558,7 +569,8 @@ class _SchemaOutcome:
     retries: int
 
 def _validate_child_output_schema(
-    child: Any, result: dict[str, Any], task_index: int, child_task_id: str, relay_child_text: Any
+    child: Any, result: dict[str, Any], task_index: int, child_task_id: str, relay_child_text: Any,
+    *, cancelled: Optional[Callable[[], bool]] = None, retry: bool = True,
 ) -> _SchemaOutcome:
     """Validate the final answer against the attached output_schema with ONE bounded retry. Schema-less children (no
     dict on ``child._delegate_output_schema``) take no branch here so their result entry stays byte-identical."""
@@ -568,7 +580,7 @@ def _validate_child_output_schema(
     from tools.delegation_output_schema import append_output_contract, build_retry_message, validate_output
     _first_text = result.get("final_response") or ""
     _schema_valid, _schema_errors = validate_output(_first_text, _output_schema)
-    if _schema_valid or not _first_text.strip() or result.get("interrupted", False):
+    if not retry or _schema_valid or not _first_text.strip() or result.get("interrupted", False):
         return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 0)
 
     # Exactly one retry turn, continuing the child's conversation. The contract is pasted again:
@@ -581,10 +593,11 @@ def _validate_child_output_schema(
         from agent.delegation_context import delegated_child_context
         from tools.delegate_tool_routes import child_profile_scope
         with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-            _retry_result = child.run_conversation(
-                user_message=append_output_contract(build_retry_message(_schema_errors), _output_schema),
-                task_id=child_task_id,
-                stream_callback=relay_child_text, conversation_history=_history,
+            retry_message = append_output_contract(build_retry_message(_schema_errors), _output_schema)
+            if cancelled is not None and cancelled():
+                return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 0)
+            _retry_result = _run_child_conversation(
+                child, retry_message, child_task_id, relay_child_text, conversation_history=_history,
             )
     except Exception as _retry_exc:
         logger.warning("Subagent %d schema-retry turn failed: %s", task_index, _retry_exc)
@@ -838,16 +851,24 @@ class _ChildRun:
     parent_task_id: Optional[str] = None
     wall_start: float = 0.0
     parent_reads_snapshot: list = field(default_factory=list)
-    deferred_future: Any = None
     turn_exit_reason: Optional[str] = None  # the child turn's own exit reason (who stopped it)
     final_entry: Optional[dict[str, Any]] = None
+    # Output-schema check (and its one repair turn), done by the fenced worker (codex r6 P1-4).
+    schema_outcome: Optional[_SchemaOutcome] = None
+    # G1 E1: the start fence and exit handoff for every child; it settles a host permit when one was granted.
+    execution: SubagentExecution = field(default_factory=SubagentExecution)
 
     def settle(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """The run's result entry, with how this stopped child may resume; kept for the durable record."""
-        from tools.delegate_tool_resumable import stamp_entry
-        with _quiet("Could not classify subagent outcome: %s"):
-            stamp_entry(self, entry)
+        """The run's result entry, with how this stopped child may resume; kept for the durable record.
+
+        A child that never entered its conversation is not classified. Classifying a timeout
+        that landed during ``record_start`` would mark the row ``ON_FIX`` and eat the claim.
+        """
         self.final_entry = entry
+        if self.execution.startup.started:
+            from tools.delegate_tool_resumable import stamp_entry
+            with _quiet("Could not classify subagent outcome: %s"):
+                stamp_entry(self, entry)
         return entry
 
     def elapsed(self) -> float:
@@ -913,12 +934,29 @@ class _ChildRun:
             self.goal = self.goal + build_worktree_context_note(self.worktree_info)
         self.wall_start = time.time()
         self.parent_reads_snapshot = list(file_state.known_reads(self.parent_task_id)) if self.parent_task_id else []
+        # The durable run record is written by the worker through ``SubagentStartup.record_durable``,
+        # and only after the start fence has passed.
+
+    def record_durable_start(self) -> None:
+        """Durable run record, written only after the worker passed the start fence (codex r6 P1-2): a start the
+        fence refuses keeps a continued child's claim, which cleanup hands back."""
         with _quiet("Durable subagent record failed: %s"):
             from tools.delegate_tool_resumable import checkpoint, record_start
             record_start(self)
             if self.heartbeat is not None:
                 self.heartbeat.checkpoint = lambda: checkpoint(self)
             self.child.tool_progress_callback = _checkpointing(self.child.tool_progress_callback, lambda: checkpoint(self))
+
+    def abandon_inconsistent_start(self) -> None:
+        """Drop a run record written while the start gate was closing.
+
+        A timeout or cancel during ``record_start`` must not leave ``outcome=running``
+        (that row would stop as ``ON_FIX`` and eat an automatic claim). The worktree
+        is not touched here.
+        """
+        from tools.delegate_tool_resumable import abandon_inconsistent_start
+        with _quiet("Durable subagent start rollback failed: %s"):
+            abandon_inconsistent_start(self)
 
     def finish_failed(
         self, entry: dict[str, Any], late_steer: Optional[str], *, preview: str, summary: str = "", status: Optional[str] = None,
@@ -984,9 +1022,9 @@ class _ChildRun:
         worker installs a non-interactive approval callback (deny/approve per delegation.subagent_auto_approve) so
         dangerous-command prompts never fall back to ``input()`` and deadlock the parent TUI. On failure: steer
         acceptance closes BEFORE the stop signal (a concurrent steer is drained into the entry or rejected, never
-        lost); a 0-API-call timeout gets a diagnostic dump; a worker that still owns the child gets ``child.close()``
-        via a Future done-callback (``close_deferred=True``) — closing here would race its still-unwinding finally
-        path.
+        lost); a 0-API-call timeout gets a diagnostic dump; ``close_deferred=True`` means the worker still owns the
+        child, so the exit handoff (``SubagentExecution``) keeps its resources until its turn unwinds. Starts are
+        fenced when the wait ends, so a worker that had not begun never starts.
         """
         from tools.daemon_pool import DaemonThreadPoolExecutor
         child, task_index = self.child, self.task_index
@@ -1009,25 +1047,67 @@ class _ChildRun:
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
 
         def _run_with_thread_capture():
-            worker_thread_holder["t"] = threading.current_thread()
-            from agent.delegation_context import delegated_child_context
-            from tools.delegate_tool_routes import child_profile_scope
-            # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
-                )
+            execution = self.execution
+            try:
+                began = execution.begin_worker()
+            except Exception:  # the host's worker-boundary recheck refused this start
+                logger.warning("Subagent %d start refused at the worker boundary", task_index)
+                began = False
+            if not began:
+                return execution.startup.not_started_result()
+            try:
+                worker_thread_holder["t"] = threading.current_thread()
 
-        future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
+                def _record_cancelled() -> bool:
+                    return execution.cancelled() or isinstance(getattr(child, "_delegate_auto_cancelled", None), str)
+
+                if not execution.startup.record_durable(
+                    self.record_durable_start,
+                    on_abandon=self.abandon_inconsistent_start,
+                    cancelled=_record_cancelled,
+                ):
+                    return execution.startup.not_started_result()
+                if isinstance(getattr(child, "_delegate_auto_cancelled", None), str):  # the parent's stop won
+                    self.abandon_inconsistent_start()
+                    return execution.startup.decline_conversation()
+                from agent.delegation_context import delegated_child_context
+                from tools.delegate_tool_routes import child_profile_scope
+                bind_child = getattr(execution.permit, "bind_child", None)
+                if callable(bind_child):
+                    bind_child(child)
+                with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+                    if not execution.startup.begin_conversation():
+                        # The gate closed after the record returned. Do not keep a running row
+                        # for a conversation that never began.
+                        self.abandon_inconsistent_start()
+                        return execution.startup.decline_conversation()
+                    result = _run_child_conversation(
+                        child, user_message, self.child_task_id, self.relay_text, **resume,
+                    )
+                if isinstance(result, dict):
+                    # codex r6 P1-4: the one schema repair turn stays inside this fenced worker, under the same
+                    # permit, liveness wait and drain as the first turn.
+                    self.schema_outcome = _validate_child_output_schema(
+                        child, result, task_index, self.child_task_id, self.relay_text,
+                        cancelled=execution.cancelled if execution.permit is not None else None,
+                    )
+                return result
+            finally:
+                execution.worker_exited()
+
+        future = None
         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.
         # Without the second, a worker wedged after its final answer holds a finite (-Q / Bot Chat
         # one-shot) turn — and its session lease — forever, since that runtime has no gateway
         # inactivity watchdog (#109749). The configured cap bounds INACTIVITY (see wait_liveness_aware).
         settled = self.heartbeat.settled if self.heartbeat is not None else threading.Event()
-        future.add_done_callback(lambda _f: settled.set())
         # Set when the stale verdict — not the configured cap — ended the wait; the entry must name that cause.
         stale_after: Optional[float] = None
         try:
+            future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
+            # A lost submission handle leaves usage unknown even after physical exit.
+            self.execution.future_received = isinstance(future, Future)
+            future.add_done_callback(lambda _f: settled.set())
             self.wait_liveness_aware(settled, child_timeout)
             if not future.done():
                 stale_after = getattr(self.heartbeat, "stale_threshold_seconds", None)
@@ -1064,12 +1144,16 @@ class _ChildRun:
         except Exception as wait_exc:
             exc: BaseException = wait_exc  # ``as`` targets are unbound after the except block
         finally:
+            # Submission can enqueue before raising, so fence starts even without a Future.
+            worker_active = self.execution.close_start()
+            if future is not None and not worker_active:
+                future.cancel()
             # Shut down without waiting — a child stuck on blocking I/O would hang wait=True forever.
             executor.shutdown(wait=False)
 
         _late_pending_steer = self.close_steering()
         _signal_child_stop(child)
-        is_timeout = isinstance(exc, (FuturesTimeoutError, TimeoutError))
+        is_timeout = future is not None and isinstance(exc, (FuturesTimeoutError, TimeoutError))
         # What actually ended the wait: the stale threshold pre-empts a longer configured cap.
         timeout_cause = stale_after if stale_after is not None else child_timeout
         duration = self.elapsed()
@@ -1111,6 +1195,14 @@ class _ChildRun:
         if diagnostic_path:
             _err += f" Diagnostic: {diagnostic_path}"
         status = "timeout" if is_timeout else "error"
+        # A timeout or cancel during the record write has not entered the conversation.
+        # Finalizing now would prune a continue tree, and the entry must not read as a
+        # started run (that stop is classified ON_FIX and eats the automatic claim).
+        if not self.execution.startup.started:
+            origin = getattr(child, "_delegate_run_origin", None)
+            resumed = getattr(child, "_delegate_continue_workspace", None)
+            if origin in ("continue", "auto") or isinstance(resumed, dict):
+                self.worktree_info = None
         _error_entry = {
             "task_index": task_index, "status": status, "summary": None, "error": _err, "exit_reason": status,
             "api_calls": child_api_calls, "duration_seconds": duration,
@@ -1123,10 +1215,12 @@ class _ChildRun:
             "_child_role": getattr(child, "_delegate_role", None),
             "diagnostic_path": diagnostic_path,
         }
+        if not self.execution.startup.started and getattr(child, "_delegate_run_origin", None) == "auto":
+            _error_entry["unstarted_auto"] = True
         _error_entry = self.finish_failed(_error_entry, _late_pending_steer, preview=f"Timed out after {duration}s" if is_timeout else str(exc))
-        close_deferred = is_timeout and not future.done()
+        close_deferred = is_timeout and worker_active and not future.done()
         if close_deferred:
-            self.deferred_future = future
+            _drain_after_timeout(child, future)
         return None, _error_entry, close_deferred
 
     def append_sibling_write_reminder(self, entry: dict[str, Any]) -> None:
@@ -1207,44 +1301,49 @@ class _ChildRun:
                 complete_kwargs["cost_usd"] = float(_cost_usd)
         _safe_progress(self.child_progress_cb, "subagent.complete", **redact_child_result(complete_kwargs, force=False))
 
-    def cleanup(self, *, heartbeat: _Heartbeat, child_pool: Any, leased_cred_id: Any, close_deferred: bool) -> None:
+    def cleanup(self, *, heartbeat: Optional[_Heartbeat], child_pool: Any, leased_cred_id: Any, close_deferred: bool) -> None:
         """Finally-path teardown (idempotent, never raises). Order matters: stop heartbeat → drop registry entry →
         release credential lease → restore the parent's process-global tool names → detach from the parent's
         interrupt list → close the child (unless a timed-out worker still owns it) → pop the child's Relay scope if
         no turn is active."""
         child = self.child
-        heartbeat.stop()
+        retained = None
 
-        # Safe even if the child was never registered (ID missing on test doubles).
-        retained = _unregister_subagent(self.subagent_id, agent=child, stopping=True) if self.subagent_id else None
-
-        if child_pool is not None and leased_cred_id is not None:
-            with _quiet("Failed to release credential lease: %s"):
-                child_pool.release_lease(leased_cred_id)
-
-        # Restore the parent's tool names so the process-global is correct for
-        # any subsequent execute_code calls or other consumers.
-        import model_tools
-        saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
-        if isinstance(saved_tool_names, list):
-            model_tools._last_resolved_tool_names = list(saved_tool_names)
-
-        _detach_child(self.parent_agent, child)
-
-        # All session/task cleanup must finish before the same IDs can be reused by continue.
+        # All session/task cleanup must finish before the same IDs can be reused by continue. G1 E1: worker-owned
+        # resources (the child, its credential lease) are handed back only once the worker has exited, then the
+        # host permit settles; ``close_deferred`` (a worker still unwinding) is what the handoff waits for.
         def finish():
-            self.close_resources()
+            try:
+                self.close_resources()
+            finally:
+                if child_pool is not None and leased_cred_id is not None:
+                    with _quiet("Failed to release credential lease: %s"):
+                        child_pool.release_lease(leased_cred_id)
             with _quiet("Durable subagent stop record failed: %s"):
-                from tools.delegate_tool_resumable import record_stop, release_unstarted
+                from tools.delegate_tool_resumable import record_stop
                 record_stop(self, self.final_entry)
-                release_unstarted(child)  # a continue that failed before record_start: its claim goes back
+                # A continue that failed before record_start: its claim goes back. The startup machine
+                # is the only hand-back; once the durable row exists this is a no-op.
+                self.execution.startup.release_claim(child)
             if self.subagent_id:
                 _mark_subagent_resumable(self.subagent_id, retained)
 
-        if close_deferred:
-            _defer_close_after_timeout(child, self.deferred_future, cleanup=finish)
-        else:
-            finish()
+        try:
+            if heartbeat is not None:
+                heartbeat.stop()
+            # Safe even if the child was never registered (ID missing on test doubles).
+            retained = _unregister_subagent(self.subagent_id, agent=child, stopping=True) if self.subagent_id else None
+
+            # Restore the parent's tool names so the process-global is correct for
+            # any subsequent execute_code calls or other consumers.
+            import model_tools
+            saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
+            if isinstance(saved_tool_names, list):
+                model_tools._last_resolved_tool_names = list(saved_tool_names)
+
+            _detach_child(self.parent_agent, child)
+        finally:
+            self.execution.controller_exited(finish)
 
     def close_resources(self) -> None:
         """Close only after the worker exits; continuation stays blocked through the entire tail."""

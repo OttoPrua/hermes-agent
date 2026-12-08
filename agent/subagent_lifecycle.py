@@ -280,6 +280,16 @@ class SubagentLifecycleService:
             raise SubagentLifecycleError("No active Hermes parent session is available.")
         request = _coerce_request(request)
         self._validate_request(request, parent)
+        from agent.subagent_execution import current_subagent_execution_policy
+        planner = getattr(current_subagent_execution_policy(), "plan", None)
+        planned_child_id = None
+        if callable(planner):
+            if request.provider is not None or request.model is not None or request.allowed_toolsets:
+                raise SubagentLifecycleError("Managed delegation uses the host route and toolsets.")
+            try:
+                planned_child_id, = planner(parent, [(request.goal, request.context, request.role, None, ())])
+            except Exception:
+                raise SubagentLifecycleError("Delegation is outside the verified parent plan") from None
         parent_session_id = _session_id_of(parent)
         if request.parent_session_id and request.parent_session_id != parent_session_id:
             raise SubagentLifecycleError("parent_session_id does not match the active session.")
@@ -317,7 +327,8 @@ class SubagentLifecycleService:
             _REGISTRY.records[subagent_id] = record
             if request.correlation_id:
                 _REGISTRY.correlations[correlation_key] = subagent_id
-        record.future = _EXECUTOR.submit(self._run, record, request.goal, parent)
+        extra = {"planned_child_id": planned_child_id} if planned_child_id else {}
+        record.future = _EXECUTOR.submit(self._run, record, request.goal, parent, **extra)
         return handle
 
     def status(self, handle: SubagentHandle | Mapping[str, Any]) -> SubagentStatus:
@@ -410,14 +421,33 @@ class SubagentLifecycleService:
             if handle.correlation_id:
                 _REGISTRY.correlations.pop((handle.parent_session_id, handle.correlation_id), None)
 
-    def _run(self, record: _Record, goal: str, parent: Any) -> None:
-        with _REGISTRY.lock:
-            if record.state is not SubagentState.CANCEL_REQUESTED:
-                record.state = SubagentState.RUNNING
-            record.started_at = record.updated_at = time.time()
+    def _run(self, record: _Record, goal: str, parent: Any, *, planned_child_id: str | None = None) -> None:
+        # The batch runner and this entry share one start machine. RUNNING is that machine's
+        # public view, not a second flag written here.
+        from agent.subagent_execution import SubagentStartup, bind_subagent_startup
+        startup = SubagentStartup()
+
+        def publish() -> None:
+            state_name = startup.public_state()
+            with _REGISTRY.lock:
+                if record.started_at is None and startup.runner_entered:
+                    record.started_at = record.updated_at = time.time()
+                if record.state is SubagentState.CANCEL_REQUESTED or record.result is not None:
+                    return
+                state = SubagentState(state_name)
+                if record.state is not state:
+                    record.state = state
+                    record.updated_at = time.time()
+
+        startup.add_listener(publish)
+        startup.enter_runner()
         try:
             from tools.delegate_tool import _run_child_lifecycle
-            raw = _run_child_lifecycle(0, goal, record.agent, parent)
+            extra = {"planned_child_id": planned_child_id} if planned_child_id else {}
+            with bind_subagent_startup(startup):
+                raw = _run_child_lifecycle(
+                    0, goal, record.agent, parent, correlation_id=record.handle.correlation_id, **extra,
+                )
             is_dict = isinstance(raw, dict)
             raw = raw if is_dict else {}
             status = str(raw.get("status", "error"))
@@ -425,10 +455,13 @@ class SubagentLifecycleService:
                 state = SubagentState.CANCELLED if record.state == SubagentState.CANCEL_REQUESTED else SubagentState.INTERRUPTED
             else:
                 state = SubagentState.SUCCEEDED if status == "completed" else SubagentState.FAILED
+            usage_metadata = {"api_calls": raw.get("api_calls", 0)} if is_dict else {}
+            if "logical_child_id" in raw:
+                usage_metadata["logical_child_id"] = raw["logical_child_id"]
             fields: dict[str, Any] = dict(
                 summary=_clip(raw.get("summary")), error_message=_clip(raw.get("error") or None),
                 error_classification=None if state == SubagentState.SUCCEEDED else status.upper(),
-                usage_metadata={"api_calls": raw.get("api_calls", 0)} if is_dict else {},
+                usage_metadata=usage_metadata,
                 tool_execution_summary={"duration_seconds": raw.get("duration_seconds", 0)} if is_dict else {},
             )
         except Exception as exc:
